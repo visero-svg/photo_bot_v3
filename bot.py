@@ -7,11 +7,11 @@ import random
 from datetime import datetime, time
 from pathlib import Path
 
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, request
 from telethon import TelegramClient, events, functions, errors
 from telethon.sessions import StringSession, SQLiteSession
 
-# ======================= НАСТРОЙКИ ======================
+# ======================= НАСТРОЙКИ (через ENV) ======================
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
@@ -102,19 +102,32 @@ def is_working_time() -> bool:
 def index():
     return render_template("index.html")
 
+@app.route("/ping")
+def ping():
+    return "ok", 200
+
 @app.route("/api/matches")
 def api_matches():
+    try:
+        limit = min(int(request.args.get("limit", 50)), 100)
+    except:
+        limit = 50
+
     conn = get_db_connection()
     c = conn.cursor()
-    c.execute("SELECT time,keyword,user,chat,text,link FROM matches ORDER BY id DESC LIMIT 300")
+    c.execute(
+        "SELECT time, keyword, user, chat, text, link FROM matches ORDER BY id DESC LIMIT ?",
+        (limit,)
+    )
     rows = c.fetchall()
     conn.close()
+
     return jsonify([{
         "time": r[0][-8:-3] if r[0] else "",
         "keyword": r[1],
-        "user": r[2],
-        "chat": r[3],
-        "text": (r[4][:140] + "...") if r[4] and len(r[4]) > 140 else (r[4] or ""),
+        "user": (r[2] or "")[:40],
+        "chat": (r[3] or "")[:50],
+        "text": (r[4][:100] + "…") if r[4] and len(r[4]) > 100 else (r[4] or ""),
         "link": r[5]
     } for r in rows])
 
@@ -154,9 +167,9 @@ def run_web():
 
 # ======================= ОСНОВНАЯ ЛОГИКА =======================
 async def main():
-    logging.info("Фото-бот запускается на Render...")
+    logging.info("Фото-бот запускается...")
 
-    # Создаём клиент ВНУТРИ event loop (исправление ошибки)
+    # Создаём клиент внутри event loop
     if SESSION_STRING:
         client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
     else:
@@ -357,7 +370,7 @@ async def main():
     await check_bot_rights()
 
     threading.Thread(target=run_web, daemon=True).start()
-    logging.info("Бот успешно запущен и слушает сообщения")
+    logging.info("Бот успешно запущен")
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
