@@ -3,7 +3,7 @@ name: Keep Render Alive (8-22 МСК)
 on:
   schedule:
     # Каждые 50 минут с 5:00 до 18:50 UTC (8:00–21:50 МСК)
-    - cron: "*/50 5-18 * * *"
+    - cron: "*/5,55 5-18 * * *"
   workflow_dispatch:
 
 jobs:
