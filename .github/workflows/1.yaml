@@ -2,8 +2,8 @@ name: Keep Render Alive (8-22 МСК)
 
 on:
   schedule:
-    # Каждые 50 минут с 5:00 до 18:50 UTC (8:00–21:50 МСК)
-    - cron: "*/5,55 5-18 * * *"
+    # Запуск примерно каждые 50 минут (минуты 5 и 55)
+    - cron: "5,55 5-18 * * *"
   workflow_dispatch:
 
 jobs:
@@ -12,4 +12,5 @@ jobs:
     steps:
       - name: Ping Render
         run: |
-          curl -s -o /dev/null -w "%{http_code}" --max-time 20 https://photo-bot-v3.onrender.com || true
+          echo "Pinging at $(date -u)"
+          curl -s -o /dev/null -w "HTTP Status: %{http_code}\n" --max-time 20 https://photo-bot-v3.onrender.com || true
