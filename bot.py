@@ -62,11 +62,6 @@ def get_db_connection():
     conn.commit()
     return conn
 
-if SESSION_STRING:
-    client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-else:
-    client = TelegramClient(SQLiteSession(str(DATA_DIR / "session")), API_ID, API_HASH)
-
 EXCLUDE_WORDS = {"фуд", "интерьерный", "фуд-фото", "интерьерная", "фудсъемка"}
 
 RESPONSES = [
@@ -153,197 +148,204 @@ def api_total_stats():
         "channels_with_hits": channels_with_hits
     })
 
-# ======================= ПРОВЕРКА ПРАВ =======================
-async def check_bot_rights():
-    logging.info("Проверка прав в каналах...")
-    report = [f"ПРОВЕРКА ПРАВ — {datetime.now():%d.%m.%Y %H:%M}\n", "=" * 70 + "\n"]
-
-    ok_count = 0
-    problem_count = 0
-
-    if not CHANNELS_FILE.exists():
-        report.append("channels.txt не найден\n")
-        with open(RIGHTS_CHECK_FILE, "w", encoding="utf-8") as f:
-            f.write("".join(report))
-        return
-
-    with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-        links = [l.strip() for l in f if l.strip() and not l.startswith("#")]
-
-    for link in links:
-        try:
-            entity = await client.get_entity(link)
-            async for _ in client.iter_messages(entity, limit=1):
-                report.append(f"ОК — вижу сообщения: {link}\n")
-                ok_count += 1
-                break
-            else:
-                report.append(f"ОК — канал пустой: {link}\n")
-                ok_count += 1
-        except errors.ChatAdminRequiredError:
-            report.append(f"НЕТ ПРАВ ЧИТАТЬ: {link}\n")
-            problem_count += 1
-        except errors.ChannelPrivateError:
-            report.append(f"ПРИВАТНЫЙ: {link}\n")
-            problem_count += 1
-        except (errors.UsernameInvalidError, errors.ChannelInvalidError):
-            report.append(f"КАНАЛ УДАЛЁН: {link}\n")
-            problem_count += 1
-        except Exception as e:
-            report.append(f"ОШИБКА: {link} → {str(e)[:50]}\n")
-            problem_count += 1
-        await asyncio.sleep(1)
-
-    report.append("=" * 70 + "\n")
-    report.append(f"Работает: {ok_count} | Проблем: {problem_count}\n")
-
-    with open(RIGHTS_CHECK_FILE, "w", encoding="utf-8") as f:
-        f.write("".join(report))
-
-    logging.info(f"Проверка завершена: {ok_count} OK, {problem_count} проблем")
-
-    if problem_count > 0:
-        try:
-            await client.send_message(
-                OWNER_ID,
-                f"Проверка прав завершена\nРаботает: {ok_count} | Проблем: {problem_count}"
-            )
-        except Exception as e:
-            logging.warning(f"Не удалось отправить уведомление: {e}")
-
-# ======================= КОМАНДА /list =======================
-@client.on(events.NewMessage(pattern=r"^/list$", from_users=OWNER_ID))
-async def cmd_list(event):
-    if not CHANNELS_FILE.exists():
-        await event.reply("channels.txt не найден")
-        return
-
-    await event.reply("Начинаю подписку по списку...")
-
-    with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-        all_links = [line.strip() for line in f if line.strip() and not line.startswith("#")]
-
-    remaining = []
-    joined = 0
-    processed = 0
-
-    for link in all_links:
-        try:
-            await asyncio.wait_for(
-                client(functions.channels.JoinChannelRequest(channel=link)),
-                timeout=15.0
-            )
-            joined += 1
-            processed += 1
-            logging.info(f"Подписан ({joined}): {link}")
-
-            if processed % 30 == 0:
-                pause = random.randint(300, 900)
-                logging.info(f"Большая пауза {pause // 60} мин...")
-                await asyncio.sleep(pause)
-
-            await asyncio.sleep(random.randint(40, 90))
-
-        except (errors.UsernameInvalidError, errors.ChannelInvalidError,
-                errors.ChatWriteForbiddenError, errors.ChannelPrivateError,
-                errors.UserAlreadyParticipantError):
-            logging.info(f"Пропускаю: {link}")
-            continue
-        except asyncio.TimeoutError:
-            logging.info(f"Таймаут: {link}")
-            continue
-        except errors.FloodWaitError as e:
-            await event.reply(f"Флуд! Жду {e.seconds} сек. Подписано: {joined}")
-            await asyncio.sleep(e.seconds + 5)
-            remaining.append(link)
-        except Exception as e:
-            logging.warning(f"Ошибка {link}: {e}")
-            remaining.append(link)
-
-    with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
-        for link in remaining:
-            f.write(link + "\n")
-
-    await event.reply(f"Готово! Подписано: {joined}. Осталось в списке: {len(remaining)}")
-
-# ======================= ОБРАБОТЧИК СООБЩЕНИЙ =======================
-@client.on(events.NewMessage)
-async def handler(event):
-    if not event.message or not event.message.message:
-        return
-    if event.message.message.startswith("/"):
-        return
-
-    text = event.message.message.lower()
-    current_keywords = load_keywords()
-
-    if any(ex in text for ex in EXCLUDE_WORDS):
-        return
-    if not any(kw in text for kw in current_keywords):
-        return
-
-    sender = await event.get_sender()
-    if not sender or getattr(sender, "bot", False):
-        return
-
-    chat = await event.get_chat()
-    chat_id = getattr(chat, "id", None)
-    chat_title = getattr(chat, "title", "Личка")
-    user_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or "Аноним"
-
-    link = "Личка"
-    if chat_id and chat_id < 0:
-        link = f"https://t.me/c/{abs(chat_id)}/{event.message.id}"
-
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    conn = get_db_connection()
-    c = conn.cursor()
-    try:
-        c.execute(
-            "INSERT INTO matches (time,keyword,user,chat,chat_id,text,link) VALUES (?,?,?,?,?,?,?)",
-            (now_str, "найдено", user_name, chat_title, chat_id, text, link)
-        )
-        if chat_id and chat_id < 0:
-            c.execute("""
-                INSERT INTO channel_stats (chat_id, chat_title, total_hits, last_hit)
-                VALUES (?, ?, 1, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    total_hits = total_hits + 1,
-                    last_hit = excluded.last_hit,
-                    chat_title = excluded.chat_title
-            """, (chat_id, chat_title, now_str))
-        conn.commit()
-    except Exception as e:
-        logging.error(f"Ошибка БД: {e}")
-    finally:
-        conn.close()
-
-    try:
-        await client.forward_messages(OWNER_ID, event.message)
-        if NOTIFY_CHANNEL:
-            await client.send_message(
-                NOTIFY_CHANNEL,
-                f"Найдено в {chat_title}!\nОт: {user_name}\n[Перейти]({link})",
-                parse_mode="md"
-            )
-    except Exception as e:
-        logging.error(f"Ошибка уведомления: {e}")
-
-    if event.is_private and is_working_time():
-        try:
-            await asyncio.sleep(random.uniform(7, 18))
-            await event.reply(random.choice(RESPONSES))
-        except Exception as e:
-            logging.warning(f"Не ответил: {e}")
-
-# ======================= ЗАПУСК =======================
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
+# ======================= ОСНОВНАЯ ЛОГИКА =======================
 async def main():
-    logging.info("Фото-бот запущен на Render")
+    logging.info("Фото-бот запускается на Render...")
+
+    # Создаём клиент ВНУТРИ event loop (исправление ошибки)
+    if SESSION_STRING:
+        client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+    else:
+        client = TelegramClient(SQLiteSession(str(DATA_DIR / "session")), API_ID, API_HASH)
+
+    # ---------- Проверка прав ----------
+    async def check_bot_rights():
+        logging.info("Проверка прав в каналах...")
+        report = [f"ПРОВЕРКА ПРАВ — {datetime.now():%d.%m.%Y %H:%M}\n", "=" * 70 + "\n"]
+        ok_count = 0
+        problem_count = 0
+
+        if not CHANNELS_FILE.exists():
+            report.append("channels.txt не найден\n")
+            with open(RIGHTS_CHECK_FILE, "w", encoding="utf-8") as f:
+                f.write("".join(report))
+            return
+
+        with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
+            links = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+
+        for link in links:
+            try:
+                entity = await client.get_entity(link)
+                async for _ in client.iter_messages(entity, limit=1):
+                    report.append(f"ОК — вижу сообщения: {link}\n")
+                    ok_count += 1
+                    break
+                else:
+                    report.append(f"ОК — канал пустой: {link}\n")
+                    ok_count += 1
+            except errors.ChatAdminRequiredError:
+                report.append(f"НЕТ ПРАВ ЧИТАТЬ: {link}\n")
+                problem_count += 1
+            except errors.ChannelPrivateError:
+                report.append(f"ПРИВАТНЫЙ: {link}\n")
+                problem_count += 1
+            except (errors.UsernameInvalidError, errors.ChannelInvalidError):
+                report.append(f"КАНАЛ УДАЛЁН: {link}\n")
+                problem_count += 1
+            except Exception as e:
+                report.append(f"ОШИБКА: {link} → {str(e)[:50]}\n")
+                problem_count += 1
+            await asyncio.sleep(1)
+
+        report.append("=" * 70 + "\n")
+        report.append(f"Работает: {ok_count} | Проблем: {problem_count}\n")
+
+        with open(RIGHTS_CHECK_FILE, "w", encoding="utf-8") as f:
+            f.write("".join(report))
+
+        logging.info(f"Проверка завершена: {ok_count} OK, {problem_count} проблем")
+
+        if problem_count > 0:
+            try:
+                await client.send_message(
+                    OWNER_ID,
+                    f"Проверка прав завершена\nРаботает: {ok_count} | Проблем: {problem_count}"
+                )
+            except Exception as e:
+                logging.warning(f"Не удалось отправить уведомление: {e}")
+
+    # ---------- Команда /list ----------
+    @client.on(events.NewMessage(pattern=r"^/list$", from_users=OWNER_ID))
+    async def cmd_list(event):
+        if not CHANNELS_FILE.exists():
+            await event.reply("channels.txt не найден")
+            return
+
+        await event.reply("Начинаю подписку по списку...")
+
+        with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
+            all_links = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+
+        remaining = []
+        joined = 0
+        processed = 0
+
+        for link in all_links:
+            try:
+                await asyncio.wait_for(
+                    client(functions.channels.JoinChannelRequest(channel=link)),
+                    timeout=15.0
+                )
+                joined += 1
+                processed += 1
+                logging.info(f"Подписан ({joined}): {link}")
+
+                if processed % 30 == 0:
+                    pause = random.randint(300, 900)
+                    logging.info(f"Большая пауза {pause // 60} мин...")
+                    await asyncio.sleep(pause)
+
+                await asyncio.sleep(random.randint(40, 90))
+
+            except (errors.UsernameInvalidError, errors.ChannelInvalidError,
+                    errors.ChatWriteForbiddenError, errors.ChannelPrivateError,
+                    errors.UserAlreadyParticipantError):
+                logging.info(f"Пропускаю: {link}")
+                continue
+            except asyncio.TimeoutError:
+                logging.info(f"Таймаут: {link}")
+                continue
+            except errors.FloodWaitError as e:
+                await event.reply(f"Флуд! Жду {e.seconds} сек. Подписано: {joined}")
+                await asyncio.sleep(e.seconds + 5)
+                remaining.append(link)
+            except Exception as e:
+                logging.warning(f"Ошибка {link}: {e}")
+                remaining.append(link)
+
+        with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
+            for link in remaining:
+                f.write(link + "\n")
+
+        await event.reply(f"Готово! Подписано: {joined}. Осталось в списке: {len(remaining)}")
+
+    # ---------- Основной обработчик ----------
+    @client.on(events.NewMessage)
+    async def handler(event):
+        if not event.message or not event.message.message:
+            return
+        if event.message.message.startswith("/"):
+            return
+
+        text = event.message.message.lower()
+        current_keywords = load_keywords()
+
+        if any(ex in text for ex in EXCLUDE_WORDS):
+            return
+        if not any(kw in text for kw in current_keywords):
+            return
+
+        sender = await event.get_sender()
+        if not sender or getattr(sender, "bot", False):
+            return
+
+        chat = await event.get_chat()
+        chat_id = getattr(chat, "id", None)
+        chat_title = getattr(chat, "title", "Личка")
+        user_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or "Аноним"
+
+        link = "Личка"
+        if chat_id and chat_id < 0:
+            link = f"https://t.me/c/{abs(chat_id)}/{event.message.id}"
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+        conn = get_db_connection()
+        c = conn.cursor()
+        try:
+            c.execute(
+                "INSERT INTO matches (time,keyword,user,chat,chat_id,text,link) VALUES (?,?,?,?,?,?,?)",
+                (now_str, "найдено", user_name, chat_title, chat_id, text, link)
+            )
+            if chat_id and chat_id < 0:
+                c.execute("""
+                    INSERT INTO channel_stats (chat_id, chat_title, total_hits, last_hit)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        total_hits = total_hits + 1,
+                        last_hit = excluded.last_hit,
+                        chat_title = excluded.chat_title
+                """, (chat_id, chat_title, now_str))
+            conn.commit()
+        except Exception as e:
+            logging.error(f"Ошибка БД: {e}")
+        finally:
+            conn.close()
+
+        try:
+            await client.forward_messages(OWNER_ID, event.message)
+            if NOTIFY_CHANNEL:
+                await client.send_message(
+                    NOTIFY_CHANNEL,
+                    f"Найдено в {chat_title}!\nОт: {user_name}\n[Перейти]({link})",
+                    parse_mode="md"
+                )
+        except Exception as e:
+            logging.error(f"Ошибка уведомления: {e}")
+
+        if event.is_private and is_working_time():
+            try:
+                await asyncio.sleep(random.uniform(7, 18))
+                await event.reply(random.choice(RESPONSES))
+            except Exception as e:
+                logging.warning(f"Не ответил: {e}")
+
+    # ---------- Запуск ----------
     load_keywords()
     get_db_connection().close()
 
@@ -353,7 +355,9 @@ async def main():
         await client.start(phone=PHONE)
 
     await check_bot_rights()
+
     threading.Thread(target=run_web, daemon=True).start()
+    logging.info("Бот успешно запущен и слушает сообщения")
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
