@@ -1,110 +1,232 @@
 import asyncio
 import logging
 import os
-import sqlite3
+import json
+import base64
 import threading
 import random
+import requests
 from datetime import datetime, time
 from pathlib import Path
+from collections import defaultdict
 
 from flask import Flask, render_template, jsonify, request
 from telethon import TelegramClient, events, functions, errors
 from telethon.sessions import StringSession, SQLiteSession
 
-# ======================= НАСТРОЙКИ (через ENV) ======================
+# ======================= НАСТРОЙКИ ======================
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
 PHONE = os.environ.get("PHONE")
 OWNER_ID = int(os.environ["OWNER_ID"])
+
 NOTIFY_CHANNEL = os.environ.get("NOTIFY_CHANNEL")
 if NOTIFY_CHANNEL and str(NOTIFY_CHANNEL).strip():
     NOTIFY_CHANNEL = int(NOTIFY_CHANNEL)
 else:
     NOTIFY_CHANNEL = None
 
+# ----- GitHub -----
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_REPO = os.environ["GITHUB_REPO"]                  # username/repo
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
+
+# ----- Динамические URL для ответов -----
+URL1 = os.environ.get("URL1", "https://aleksviphoto.ru/portfolio1")
+URL2 = os.environ.get("URL2", "https://aleksviphoto.ru/portfolio2")
+URL3 = os.environ.get("URL3", "https://aleksviphoto.ru/")
+
+# Пути файлов на GitHub
+MATCHES_PATH = "data/matches.json"
+CHANNEL_STATS_PATH = "data/channel_stats.json"
+KEYWORDS_PATH = "data/keywords.txt"          # основные ключевые слова для детекции
+KEYWORD1_PATH = "data/keyword1.txt"          # группа → URL1
+KEYWORD2_PATH = "data/keyword2.txt"          # группа → URL2
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
-KEYWORDS_FILE = DATA_DIR / "keywords.txt"
 CHANNELS_FILE = BASE_DIR / "channels.txt"
 RIGHTS_CHECK_FILE = DATA_DIR / "проверка_прав.txt"
-DB_PATH = DATA_DIR / "log.db"
 # =========================================================
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s")
 app = Flask(__name__)
 
-def get_db_connection():
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS matches (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            time TEXT,
-            keyword TEXT,
-            user TEXT,
-            chat TEXT,
-            chat_id INTEGER,
-            text TEXT,
-            link TEXT
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS channel_stats (
-            chat_id INTEGER PRIMARY KEY,
-            chat_title TEXT,
-            total_hits INTEGER DEFAULT 0,
-            last_hit TEXT
-        )
-    """)
-    conn.commit()
-    return conn
+HEADERS = {
+    "Authorization": f"token {GITHUB_TOKEN}",
+    "Accept": "application/vnd.github.v3+json"
+}
+
+# ======================= GITHUB STORAGE =======================
+
+def github_get_file(path: str):
+    """Получить содержимое файла + sha"""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
+    r = requests.get(url, headers=HEADERS, params={"ref": GITHUB_BRANCH})
+    if r.status_code == 404:
+        return None, None
+    r.raise_for_status()
+    data = r.json()
+    content = base64.b64decode(data["content"]).decode("utf-8")
+    return content, data["sha"]
+
+
+def github_put_file(path: str, content: str, message: str, sha: str = None):
+    """Создать/обновить файл"""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{path}"
+    payload = {
+        "message": message,
+        "content": base64.b64encode(content.encode("utf-8")).decode("utf-8"),
+        "branch": GITHUB_BRANCH
+    }
+    if sha:
+        payload["sha"] = sha
+    r = requests.put(url, headers=HEADERS, json=payload)
+    r.raise_for_status()
+    return r.json()
+
+
+def load_matches() -> list:
+    content, _ = github_get_file(MATCHES_PATH)
+    if content is None:
+        return []
+    try:
+        return json.loads(content)
+    except:
+        return []
+
+
+def save_matches(matches: list):
+    _, sha = github_get_file(MATCHES_PATH)
+    github_put_file(
+        MATCHES_PATH,
+        json.dumps(matches, ensure_ascii=False, indent=2),
+        f"Update matches {datetime.now():%Y-%m-%d %H:%M}",
+        sha
+    )
+
+
+def load_channel_stats() -> dict:
+    content, _ = github_get_file(CHANNEL_STATS_PATH)
+    if content is None:
+        return {}
+    try:
+        return json.loads(content)
+    except:
+        return {}
+
+
+def save_channel_stats(stats: dict):
+    _, sha = github_get_file(CHANNEL_STATS_PATH)
+    github_put_file(
+        CHANNEL_STATS_PATH,
+        json.dumps(stats, ensure_ascii=False, indent=2),
+        f"Update channel_stats {datetime.now():%Y-%m-%d %H:%M}",
+        sha
+    )
+
+
+def add_match_record(record: dict):
+    """Добавить срабатывание + обновить статистику каналов"""
+    matches = load_matches()
+    matches.append(record)
+    if len(matches) > 5000:                     # ограничение размера
+        matches = matches[-5000:]
+    save_matches(matches)
+
+    chat_id = record.get("chat_id")
+    if chat_id and chat_id < 0:
+        stats = load_channel_stats()
+        key = str(chat_id)
+        if key not in stats:
+            stats[key] = {
+                "chat_title": record.get("chat", "Неизвестно"),
+                "total_hits": 0,
+                "last_hit": None
+            }
+        stats[key]["total_hits"] += 1
+        stats[key]["last_hit"] = record.get("time")
+        stats[key]["chat_title"] = record.get("chat", stats[key]["chat_title"])
+        save_channel_stats(stats)
+
+
+# ======================= КЛЮЧЕВЫЕ СЛОВА =======================
 
 EXCLUDE_WORDS = {"фуд", "интерьерный", "фуд-фото", "интерьерная", "фудсъемка"}
 
-RESPONSES = [
+RESPONSE_TEMPLATES = [
     "Добрый день! Я фотограф из Москвы (Мытищи/Королёв/Пушкино). Работаю по всему Подмосковью.\n"
-    "Примеры работ: https://aleksviphoto.ru/\n"
+    "Примеры работ: {url}\n"
     "Буду рад обсудить вашу съёмку — пишите прямо здесь!",
 
     "Привет! Вижу, вы ищете фотографа. Я из Подмосковья, снимаю свадьбы, репортажи, семейные съёмки.\n"
-    "Портфолио: https://aleksviphoto.ru/\n"
+    "Портфолио: {url}\n"
     "Напишите, что нужно — подберу удобное время и бюджет",
 
     "Здравствуйте! Я фотограф-репортажник из Москвы. Готов приехать в любой район.\n"
-    "Работы: https://aleksviphoto.ru/\n"
+    "Работы: {url}\n"
     "Пишите — всё обсудим!"
 ]
 
-def load_keywords():
-    if KEYWORDS_FILE.exists():
-        with open(KEYWORDS_FILE, "r", encoding="utf-8") as f:
-            return {line.strip().lower() for line in f if line.strip()}
+
+def load_keywords() -> set:
+    """Основные ключевые слова для детекции"""
+    content, _ = github_get_file(KEYWORDS_PATH)
+    if content:
+        return {line.strip().lower() for line in content.splitlines() if line.strip()}
+
     default = {
         "ищу фотографа", "нужен фотограф", "требуется фотограф", "ищу съемку",
         "нужна съемка", "фотосессия", "фотограф репортажный", "фотограф в москве",
         "фотограф москва", "фотограф мытищи", "фотограф королев", "фотограф пушкино",
         "фотограф подмосковье", "цена договорная", "ищу исполнителя"
     }
-    with open(KEYWORDS_FILE, "w", encoding="utf-8") as f:
-        for kw in default:
-            f.write(kw + "\n")
+    text = "\n".join(sorted(default)) + "\n"
+    try:
+        github_put_file(KEYWORDS_PATH, text, "Create keywords.txt")
+    except Exception as e:
+        logging.warning(f"Не удалось создать keywords.txt: {e}")
     return default
+
+
+def load_keyword_group(path: str) -> set:
+    content, _ = github_get_file(path)
+    if content:
+        return {line.strip().lower() for line in content.splitlines() if line.strip()}
+    return set()
+
+
+def load_all_response_keywords():
+    return load_keyword_group(KEYWORD1_PATH), load_keyword_group(KEYWORD2_PATH)
+
+
+def get_response_url(matched_keyword: str, kw1: set, kw2: set) -> str:
+    if matched_keyword in kw1:
+        return URL1
+    if matched_keyword in kw2:
+        return URL2
+    return URL3
+
 
 def is_working_time() -> bool:
     now = datetime.now().time()
     return time(8, 0) <= now < time(22, 0)
 
-# ======================= ВЕБ =======================
+
+# ======================= FLASK + API =======================
+
 @app.route("/")
 def index():
     return render_template("index.html")
 
+
 @app.route("/ping")
 def ping():
     return "ok", 200
+
 
 @app.route("/api/matches")
 def api_matches():
@@ -113,63 +235,70 @@ def api_matches():
     except:
         limit = 50
 
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute(
-        "SELECT time, keyword, user, chat, text, link FROM matches ORDER BY id DESC LIMIT ?",
-        (limit,)
-    )
-    rows = c.fetchall()
-    conn.close()
+    matches = load_matches()
+    matches = sorted(matches, key=lambda x: x.get("time", ""), reverse=True)[:limit]
 
     return jsonify([{
-        "time": r[0][-8:-3] if r[0] else "",
-        "keyword": r[1],
-        "user": (r[2] or "")[:40],
-        "chat": (r[3] or "")[:50],
-        "text": (r[4][:100] + "…") if r[4] and len(r[4]) > 100 else (r[4] or ""),
-        "link": r[5]
-    } for r in rows])
+        "time": (m.get("time") or "")[-8:-3],
+        "keyword": m.get("keyword", ""),
+        "user": (m.get("user") or "")[:40],
+        "chat": (m.get("chat") or "")[:50],
+        "text": ((m.get("text") or "")[:100] + "…") if m.get("text") and len(m.get("text", "")) > 100 else (m.get("text") or ""),
+        "link": m.get("link")
+    } for m in matches])
+
 
 @app.route("/api/channel_stats")
 def api_channel_stats():
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT chat_title, total_hits, last_hit FROM channel_stats ORDER BY total_hits DESC")
-    rows = c.fetchall()
-    conn.close()
+    stats = load_channel_stats()
+    rows = sorted(stats.values(), key=lambda x: x.get("total_hits", 0), reverse=True)
     return jsonify([{
-        "title": r[0] or "Неизвестно",
-        "hits": r[1],
-        "last_hit": r[2][-8:-3] if r[2] else "Никогда"
+        "title": r.get("chat_title") or "Неизвестно",
+        "hits": r.get("total_hits", 0),
+        "last_hit": (r.get("last_hit") or "")[-8:-3] if r.get("last_hit") else "Никогда"
     } for r in rows])
+
 
 @app.route("/api/total_stats")
 def api_total_stats():
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM matches")
-    total_matches = c.fetchone()[0]
-    c.execute("SELECT COUNT(DISTINCT chat_id) FROM matches WHERE chat_id < 0")
-    active_channels = c.fetchone()[0]
-    c.execute("SELECT COUNT(DISTINCT chat_id) FROM channel_stats WHERE total_hits > 0")
-    channels_with_hits = c.fetchone()[0]
-    conn.close()
+    matches = load_matches()
+    stats = load_channel_stats()
+
+    total_matches = len(matches)
+    active_channels = len({m.get("chat_id") for m in matches if m.get("chat_id") and m.get("chat_id") < 0})
+    channels_with_hits = len([s for s in stats.values() if s.get("total_hits", 0) > 0])
+
     return jsonify({
         "total_matches": total_matches,
         "active_channels": active_channels,
         "channels_with_hits": channels_with_hits
     })
 
+
+@app.route("/api/monthly_stats")
+def api_monthly_stats():
+    matches = load_matches()
+    monthly = defaultdict(int)
+    for m in matches:
+        try:
+            dt = datetime.strptime(m["time"], "%Y-%m-%d %H:%M")
+            key = dt.strftime("%Y-%m")
+            monthly[key] += 1
+        except:
+            continue
+    return jsonify(dict(sorted(monthly.items(), reverse=True)))
+
+
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
-# ======================= ОСНОВНАЯ ЛОГИКА =======================
-async def main():
-    logging.info("Фото-бот запускается...")
 
-    # Создаём клиент внутри event loop
+# ======================= ОСНОВНАЯ ЛОГИКА =======================
+
+async def main():
+    logging.info("Фото-бот запускается (данные на GitHub + динамические ответы)...")
+
     if SESSION_STRING:
         client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
     else:
@@ -297,10 +426,18 @@ async def main():
 
         text = event.message.message.lower()
         current_keywords = load_keywords()
+        kw1, kw2 = load_all_response_keywords()
 
         if any(ex in text for ex in EXCLUDE_WORDS):
             return
-        if not any(kw in text for kw in current_keywords):
+
+        matched_keyword = None
+        for kw in current_keywords:
+            if kw in text:
+                matched_keyword = kw
+                break
+
+        if not matched_keyword:
             return
 
         sender = await event.get_sender()
@@ -318,49 +455,48 @@ async def main():
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-        conn = get_db_connection()
-        c = conn.cursor()
+        record = {
+            "time": now_str,
+            "keyword": matched_keyword,
+            "user": user_name,
+            "chat": chat_title,
+            "chat_id": chat_id,
+            "text": text,
+            "link": link
+        }
+
         try:
-            c.execute(
-                "INSERT INTO matches (time,keyword,user,chat,chat_id,text,link) VALUES (?,?,?,?,?,?,?)",
-                (now_str, "найдено", user_name, chat_title, chat_id, text, link)
-            )
-            if chat_id and chat_id < 0:
-                c.execute("""
-                    INSERT INTO channel_stats (chat_id, chat_title, total_hits, last_hit)
-                    VALUES (?, ?, 1, ?)
-                    ON CONFLICT(chat_id) DO UPDATE SET
-                        total_hits = total_hits + 1,
-                        last_hit = excluded.last_hit,
-                        chat_title = excluded.chat_title
-                """, (chat_id, chat_title, now_str))
-            conn.commit()
+            add_match_record(record)
+            logging.info(f"Сохранено: {chat_title} | {user_name} | {matched_keyword}")
         except Exception as e:
-            logging.error(f"Ошибка БД: {e}")
-        finally:
-            conn.close()
+            logging.error(f"Ошибка сохранения в GitHub: {e}")
 
         try:
             await client.forward_messages(OWNER_ID, event.message)
             if NOTIFY_CHANNEL:
                 await client.send_message(
                     NOTIFY_CHANNEL,
-                    f"Найдено в {chat_title}!\nОт: {user_name}\n[Перейти]({link})",
+                    f"Найдено в {chat_title}!\nОт: {user_name}\nКлюч: `{matched_keyword}`\n[Перейти]({link})",
                     parse_mode="md"
                 )
         except Exception as e:
             logging.error(f"Ошибка уведомления: {e}")
 
+        # Динамический ответ
         if event.is_private and is_working_time():
             try:
+                selected_url = get_response_url(matched_keyword, kw1, kw2)
+                template = random.choice(RESPONSE_TEMPLATES)
+                reply_text = template.format(url=selected_url)
+
                 await asyncio.sleep(random.uniform(7, 18))
-                await event.reply(random.choice(RESPONSES))
+                await event.reply(reply_text)
+                logging.info(f"Ответил URL: {selected_url} (keyword: {matched_keyword})")
             except Exception as e:
                 logging.warning(f"Не ответил: {e}")
 
     # ---------- Запуск ----------
     load_keywords()
-    get_db_connection().close()
 
     if SESSION_STRING:
         await client.start()
@@ -372,6 +508,7 @@ async def main():
     threading.Thread(target=run_web, daemon=True).start()
     logging.info("Бот успешно запущен")
     await client.run_until_disconnected()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
