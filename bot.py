@@ -33,8 +33,8 @@ GITHUB_REPO = os.environ["GITHUB_REPO"]                  # username/repo
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 
 # ----- Динамические URL для ответов -----
-URL1 = os.environ.get("URL1", "https://aleksviphoto.ru/portfolio1")
-URL2 = os.environ.get("URL2", "https://aleksviphoto.ru/portfolio2")
+URL1 = os.environ.get("URL1", "https://aleksviphoto.ru/portfolio_reportazh")
+URL2 = os.environ.get("URL2", "https://aleksviphoto.ru/portfolio_semeynaya")
 URL3 = os.environ.get("URL3", "https://aleksviphoto.ru/")
 
 # Пути файлов на GitHub
@@ -203,12 +203,13 @@ def load_all_response_keywords():
     return load_keyword_group(KEYWORD1_PATH), load_keyword_group(KEYWORD2_PATH)
 
 
-def get_response_url(matched_keyword: str, kw1: set, kw2: set) -> str:
+def get_response_data(matched_keyword: str, kw1: set, kw2: set) -> tuple[str, str]:
     if matched_keyword in kw1:
-        return URL1
+        return URL1, RESPONSE_TEMPLATES[0]
     if matched_keyword in kw2:
-        return URL2
-    return URL3
+        return URL2, RESPONSE_TEMPLATES[1]
+    return URL3, RESPONSE_TEMPLATES[2]
+
 
 
 def is_working_time() -> bool:
@@ -482,11 +483,10 @@ async def main():
         except Exception as e:
             logging.error(f"Ошибка уведомления: {e}")
 
-        # Динамический ответ
+             # Динамический ответ
         if event.is_private and is_working_time():
             try:
-                selected_url = get_response_url(matched_keyword, kw1, kw2)
-                template = random.choice(RESPONSE_TEMPLATES)
+                selected_url, template = get_response_data(matched_keyword, kw1, kw2)
                 reply_text = template.format(url=selected_url)
 
                 await asyncio.sleep(random.uniform(7, 18))
@@ -494,6 +494,7 @@ async def main():
                 logging.info(f"Ответил URL: {selected_url} (keyword: {matched_keyword})")
             except Exception as e:
                 logging.warning(f"Не ответил: {e}")
+
 
     # ---------- Запуск ----------
     load_keywords()
