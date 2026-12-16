@@ -33,8 +33,8 @@ GITHUB_REPO = os.environ["GITHUB_REPO"]                  # username/repo
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 
 # ----- Динамические URL для ответов -----
-URL1 = os.environ.get("URL1", "https://aleksviphoto.ru/portfolio_reportazh")
-URL2 = os.environ.get("URL2", "https://aleksviphoto.ru/portfolio_semeynaya")
+URL1 = os.environ.get("URL1", "https://aleksviphoto.ru/")
+URL2 = os.environ.get("URL2", "https://aleksviphoto.ru/")
 URL3 = os.environ.get("URL3", "https://aleksviphoto.ru/")
 
 # Пути файлов на GitHub
